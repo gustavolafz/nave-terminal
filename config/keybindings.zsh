@@ -449,3 +449,9 @@ bindkey "^[[47;5u" _nave_toggle_comment  # Ctrl+/ (CSI u via WT)
 bindkey "^[[59;5u" _nave_toggle_comment  # Ctrl+; (CSI u via WT / ABNT2)
 bindkey "^[l"      clear-screen          # Alt+L (Clear screen since Ctrl+L selects line)
 bindkey "^[e"      edit-command-line     # Alt+E (Open command in $EDITOR)
+
+# Ignore Ctrl+F4 silently at the Zsh prompt (closes nave-edit when inside `ne`)
+function _nave_noop { :; }
+zle -N _nave_noop
+bindkey "^[[1;5S"  _nave_noop            # Ctrl+F4 (xterm / Windows Terminal)
+bindkey "^[[14;5~" _nave_noop            # Ctrl+F4 (vt220 / rxvt)

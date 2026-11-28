@@ -2769,6 +2769,17 @@ impl App {
     }
 
     fn handle_key(&mut self, k: KeyEvent, cols: usize, rows: usize) {
+        // Global Ctrl+F4: close all panes/tabs/terminal and exit nave-edit back to shell
+        if k.ctrl
+            && !k.alt
+            && !k.shift
+            && k.code == KeyCode::F(4)
+            && !matches!(self.mode, Mode::ConfirmQuit)
+        {
+            self.request_quit();
+            return;
+        }
+
         // Global Alt+1..6 live palette switch (persisted in edit.conf)
         if k.alt && !k.ctrl && !k.shift {
             if let KeyCode::Char(c @ '1'..='6') = k.code {
@@ -2795,12 +2806,14 @@ impl App {
                 match k.code {
                     KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('y') | KeyCode::Char('Y') => {
                         if self.save_all_dirty() {
+                            self.judge.cancel();
                             self.should_quit = true;
                         } else {
                             self.mode = Mode::Edit;
                         }
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.judge.cancel();
                         self.should_quit = true;
                     }
                     KeyCode::Esc | KeyCode::Char('c') => {
@@ -3217,14 +3230,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('q') => {
-                    if self.cfg.auto_save {
-                        self.flush_auto_save();
-                    }
-                    if self.docs.iter().flatten().any(|d| d.is_dirty()) {
-                        self.mode = Mode::ConfirmQuit;
-                    } else {
-                        self.should_quit = true;
-                    }
+                    self.request_quit();
                     return;
                 }
                 KeyCode::Char('w') => {
@@ -4301,6 +4307,7 @@ impl App {
                 }
                 PickerAction::EqualizePanes => self.equalize_panes(),
                 PickerAction::ClosePane => self.close_active_pane(),
+                PickerAction::QuitAll => self.request_quit(),
                 PickerAction::ToggleTerminal => self.toggle_terminal(cols, rows),
                 PickerAction::RestartTerminal => self.restart_terminal(cols, rows),
                 PickerAction::ToggleMarkdownPreview => self.toggle_markdown_preview(cols, rows),
@@ -4403,8 +4410,31 @@ impl App {
         }
     }
 
+    fn request_quit(&mut self) {
+        if self.cfg.auto_save {
+            self.flush_auto_save();
+        }
+        let jid = self.judge_doc_id;
+        let has_dirty = self
+            .docs
+            .iter()
+            .enumerate()
+            .any(|(did, slot)| Some(did) != jid && slot.as_ref().is_some_and(|d| d.is_dirty()));
+        if has_dirty {
+            self.term_focused = false;
+            self.mode = Mode::ConfirmQuit;
+        } else {
+            self.judge.cancel();
+            self.should_quit = true;
+        }
+    }
+
     fn save_all_dirty(&mut self) -> bool {
+        let jid = self.judge_doc_id;
         for did in 0..self.docs.len() {
+            if Some(did) == jid {
+                continue;
+            }
             let needs_save = self.docs[did].as_ref().is_some_and(|d| d.is_dirty());
             if !needs_save {
                 continue;
@@ -4796,7 +4826,7 @@ fn parse_file_arg(arg: &str) -> (PathBuf, Option<usize>) {
 
 fn print_help() {
     println!(
-        "{}\n\nUso:\n  nave-edit [opcoes] [arquivo[:linha] ...]\n  nave-edit +<linha> <arquivo>\n\nOpcoes:\n  -h, --help          Mostra esta ajuda\n  -v, --version       Mostra versao\n  -p, --preview       Abre arquivo(s) .md direto no Modo Visualizacao (Reader)\n  --preview-split     Abre .md em Split Vivo (editor a esquerda | preview a direita)\n  --cp                Abre layout Maratona 3 paineis (codigo | in.txt / expected.txt)\n  -O                  Abre multiplos arquivos lado a lado (│)\n  -o                  Abre multiplos arquivos acima/abaixo (─)\n  --render-once <f>   Renderiza 1 frame estatico e sai\n\nAtalhos principais (VS Code + Multi-Janela + CP Suite + Markdown Reader):\n  Ctrl+S salvar · Ctrl+Q sair · Ctrl+W fechar aba · Ctrl+P abrir arquivo · F1 comandos\n  Alt+P / F7 preview .md · Ctrl+K m preview .md ao lado (split vivo) · [/] secoes .md\n  F5 compilar+julgar (O2) · F6 debug (ASan+UBSan) · F8 prox erro · Ctrl+Space autocomplete\n  Ctrl+Shift+O ir p/ simbolo/titulo · Ctrl+] / Alt+M pular par {{}} · Ctrl+' terminal integrado\n  Ctrl+\\ dividir lado a lado · Ctrl+K - dividir topo/base · Ctrl+1..9 focar/criar painel\n  Ctrl+PgUp/PgDn viajar abas · Alt+=/Alt+- redimensionar · Ctrl+D multi-cursor · Alt+1..6 paletas",
+        "{}\n\nUso:\n  nave-edit [opcoes] [arquivo[:linha] ...]\n  nave-edit +<linha> <arquivo>\n\nOpcoes:\n  -h, --help          Mostra esta ajuda\n  -v, --version       Mostra versao\n  -p, --preview       Abre arquivo(s) .md direto no Modo Visualizacao (Reader)\n  --preview-split     Abre .md em Split Vivo (editor a esquerda | preview a direita)\n  --cp                Abre layout Maratona 3 paineis (codigo | in.txt / expected.txt)\n  -O                  Abre multiplos arquivos lado a lado (│)\n  -o                  Abre multiplos arquivos acima/abaixo (─)\n  --render-once <f>   Renderiza 1 frame estatico e sai\n\nAtalhos principais (VS Code + Multi-Janela + CP Suite + Markdown Reader):\n  Ctrl+S salvar · Ctrl+Q / Ctrl+F4 sair · Ctrl+W fechar aba · Ctrl+P abrir arquivo · F1 comandos\n  Alt+P / F7 preview .md · Ctrl+K m preview .md ao lado (split vivo) · [/] secoes .md\n  F5 compilar+julgar (O2) · F6 debug (ASan+UBSan) · F8 prox erro · Ctrl+Space autocomplete\n  Ctrl+Shift+O ir p/ simbolo/titulo · Ctrl+] / Alt+M pular par {{}} · Ctrl+' terminal integrado\n  Ctrl+\\ dividir lado a lado · Ctrl+K - dividir topo/base · Ctrl+1..9 focar/criar painel\n  Ctrl+PgUp/PgDn viajar abas · Alt+=/Alt+- redimensionar · Ctrl+D multi-cursor · Alt+1..6 paletas",
         VERSION
     );
 }

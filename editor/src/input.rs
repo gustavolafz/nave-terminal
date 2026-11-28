@@ -380,6 +380,10 @@ fn decode_csi(params: &str, final_ch: char) -> Option<Event> {
             4 | 8 => KeyCode::End,
             5 => KeyCode::PageUp,
             6 => KeyCode::PageDown,
+            11 => KeyCode::F(1),
+            12 => KeyCode::F(2),
+            13 => KeyCode::F(3),
+            14 => KeyCode::F(4),
             15 => KeyCode::F(5),
             17 => KeyCode::F(6),
             18 => KeyCode::F(7),
@@ -527,5 +531,10 @@ mod tests {
             d.next_event(),
             Some(Event::Key(KeyEvent { code: KeyCode::Char('0'), ctrl: false, alt: true, shift: true }))
         );
+
+        // Ctrl+F4: standard xterm/WT CSI 1;5S and vt220/rxvt CSI 14;5~
+        d.push(b"\x1b[1;5S\x1b[14;5~");
+        assert_eq!(d.next_event(), Some(Event::Key(KeyEvent::ctrl(KeyCode::F(4)))));
+        assert_eq!(d.next_event(), Some(Event::Key(KeyEvent::ctrl(KeyCode::F(4)))));
     }
 }

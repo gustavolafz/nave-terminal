@@ -78,6 +78,7 @@ pub enum PickerAction {
     ResizePaneMode,
     EqualizePanes,
     ClosePane,
+    QuitAll,
     ToggleTerminal,
     RestartTerminal,
     ToggleMarkdownPreview,
@@ -479,6 +480,11 @@ impl Picker {
                 label: "Fechar Painel Atual".into(),
                 detail: "Ctrl+K w".into(),
                 action: PickerAction::ClosePane,
+            },
+            PickerItem {
+                label: "Fechar Tudo e Sair do Editor (Voltar ao Terminal)".into(),
+                detail: "Ctrl+F4 · Ctrl+Q".into(),
+                action: PickerAction::QuitAll,
             },
             PickerItem {
                 label: "Alternar Terminal Integrado (VS Code)".into(),
