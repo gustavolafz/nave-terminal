@@ -3332,7 +3332,7 @@ impl App {
                     self.paste_in_editor(&txt);
                     return;
                 }
-                KeyCode::Char('/') => {
+                KeyCode::Char('/') | KeyCode::Char(';') => {
                     if self.active_is_md_preview() {
                         return;
                     }

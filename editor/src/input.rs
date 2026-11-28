@@ -441,8 +441,8 @@ mod tests {
         assert_eq!(d.next_event(), Some(Event::Key(KeyEvent::plain(KeyCode::Char('ç')))));
         assert_eq!(d.next_event(), Some(Event::Key(KeyEvent::plain(KeyCode::Char('ã')))));
 
-        // CSI u: Ctrl+Shift+Z, Ctrl+Shift+L, Ctrl+; (47;5u)
-        d.push(b"\x1b[90;6u\x1b[76;6u\x1b[47;5u");
+        // CSI u: Ctrl+Shift+Z, Ctrl+Shift+L, Ctrl+/ (47;5u), Ctrl+; (59;5u)
+        d.push(b"\x1b[90;6u\x1b[76;6u\x1b[47;5u\x1b[59;5u");
         assert_eq!(
             d.next_event(),
             Some(Event::Key(KeyEvent { code: KeyCode::Char('z'), ctrl: true, alt: false, shift: true }))
@@ -454,6 +454,10 @@ mod tests {
         assert_eq!(
             d.next_event(),
             Some(Event::Key(KeyEvent { code: KeyCode::Char('/'), ctrl: true, alt: false, shift: false }))
+        );
+        assert_eq!(
+            d.next_event(),
+            Some(Event::Key(KeyEvent { code: KeyCode::Char(';'), ctrl: true, alt: false, shift: false }))
         );
 
         // Bracketed paste

@@ -445,6 +445,7 @@ bindkey "^[[68;6u" _nave_duplicate       # Ctrl+Shift+D (Duplicate selection or 
 bindkey "^[[1;4B"  _nave_duplicate       # Shift+Alt+Down (Duplicate line/selection, VS Code native)
 bindkey "^[[1;4A"  _nave_duplicate       # Shift+Alt+Up (Duplicate line/selection, VS Code native)
 bindkey "^_"       _nave_toggle_comment  # Ctrl+/ (Toggle # comment)
-bindkey "^[[47;5u" _nave_toggle_comment  # Ctrl+; ABNT2 / Ctrl+/ US (CSI u via WT)
+bindkey "^[[47;5u" _nave_toggle_comment  # Ctrl+/ (CSI u via WT)
+bindkey "^[[59;5u" _nave_toggle_comment  # Ctrl+; (CSI u via WT / ABNT2)
 bindkey "^[l"      clear-screen          # Alt+L (Clear screen since Ctrl+L selects line)
 bindkey "^[e"      edit-command-line     # Alt+E (Open command in $EDITOR)
