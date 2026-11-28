@@ -18,7 +18,8 @@ mod terminal;
 use config::EditorConfig;
 use cp_assist::{
     all_snippets, compute_completions, detect_cp_pitfall, extract_leetcode_solution,
-    extract_symbols, file_has_custom_hash, find_snippet, CompletionKind, CompletionPopup, CpTimer,
+    extract_symbols, file_has_custom_hash, find_snippet, format_dsa_solution, CompletionKind,
+    CompletionPopup, CpTimer,
 };
 use document::{Document, Motion, Selection};
 use input::{Event, InputDecoder, KeyCode, KeyEvent, MouseKind};
@@ -1116,6 +1117,26 @@ impl App {
         self.pending_pane_pickers.clear();
         let snips = all_snippets(self.doc().lang);
         self.mode = Mode::Picker(Picker::snippets_picker(&snips));
+    }
+
+    fn format_active_dsa_solution(&mut self) {
+        if self.active_is_md_preview() {
+            return;
+        }
+        self.clear_completion();
+        let (formatted, changed) = {
+            let d = self.doc();
+            let cur = d.rope.slice(0, d.rope.len_bytes());
+            let fmt = format_dsa_solution(&d.rope, d.lang, d.tab_width);
+            let diff = fmt != cur;
+            (fmt, diff)
+        };
+        if changed {
+            self.doc_mut().replace_full_text_atomic(&formatted);
+            self.set_status("✓ Solucao formatada no padrao DSA (Ctrl+Z desfaz)");
+        } else {
+            self.set_status("✓ Codigo ja esta no padrao DSA");
+        }
     }
 
     fn copy_leetcode_solution(&mut self) {
@@ -3008,6 +3029,10 @@ impl App {
                     self.move_active_tab(Dir::Right, cols, rows);
                     return;
                 }
+                KeyCode::Char('f') => {
+                    self.format_active_dsa_solution();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -3025,6 +3050,10 @@ impl App {
                 }
                 KeyCode::Char('0') | KeyCode::Char(')') => {
                     self.toggle_split_orientation();
+                    return;
+                }
+                KeyCode::Char('f') => {
+                    self.format_active_dsa_solution();
                     return;
                 }
                 _ => {}
@@ -4079,6 +4108,7 @@ impl App {
                     }
                 }
                 PickerAction::CopyLeetCodeSolution => self.copy_leetcode_solution(),
+                PickerAction::FormatDsaSolution => self.format_active_dsa_solution(),
                 PickerAction::TimerStopwatch => {
                     self.cp_timer.start_stopwatch();
                     self.set_status("⏱ Cronometro CP iniciado");

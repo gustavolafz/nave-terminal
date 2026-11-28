@@ -53,6 +53,7 @@ pub enum PickerAction {
     GotoSymbol,
     JumpMatchingBracket,
     CopyLeetCodeSolution,
+    FormatDsaSolution,
     TimerStopwatch,
     TimerCountdown(u64),
     TimerTogglePause,
@@ -538,6 +539,11 @@ impl Picker {
                 label: "CP: Parar Judge / Stress Test em andamento".into(),
                 detail: "cancela execucao".into(),
                 action: PickerAction::StressTestCancel,
+            },
+            PickerItem {
+                label: "CP: Formatar Solucao DSA (Indent + Operadores + Estilo)".into(),
+                detail: "Shift+Alt+F · Ctrl+Alt+F (Ctrl+Z desfaz)".into(),
+                action: PickerAction::FormatDsaSolution,
             },
             PickerItem {
                 label: "CP: Copiar Solution Limpa p/ LeetCode (Clipboard)".into(),

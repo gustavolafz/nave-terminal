@@ -949,6 +949,26 @@ impl Document {
         self.cursors.iter().any(|c| !c.is_empty())
     }
 
+    pub fn replace_full_text_atomic(&mut self, new_text: &str) {
+        let old_len = self.rope.len_bytes();
+        let (old_row, old_col) = self.primary_line_col();
+        self.record_tx(None, |doc| {
+            if old_len > 0 {
+                doc.rope.remove(0, old_len);
+            }
+            if !new_text.is_empty() {
+                doc.rope.insert(0, new_text);
+            }
+            let max_row = doc.rope.line_count().saturating_sub(1);
+            let target_row = old_row.min(max_row);
+            let line_chars = doc.rope.line(target_row).chars().count();
+            let target_col = old_col.min(line_chars);
+            let bpos = doc.rope.line_col_to_byte(target_row, target_col);
+            doc.cursors = vec![Selection::caret(bpos)];
+            doc.primary = 0;
+        });
+    }
+
     /// VS Code-style linewise paste (after Ctrl+C / Ctrl+X with no selection):
     /// clones the line cleanly right BELOW the current line (instead of sandwiching mid-line!),
     /// or fills cleanly in-place when the current line is blank/whitespace-only.

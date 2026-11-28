@@ -1262,6 +1262,579 @@ fn format_hms(secs: u64) -> String {
 // Unit Tests
 // =============================================================================
 
+// =============================================================================
+// 7. Native 0ms DSA Solution Formatter (Alt+F / Shift+Alt+F)
+// =============================================================================
+
+/// Format a competitive programming / DSA solution cleanly in-memory:
+/// - Brace-aware indentation (4 spaces for C++/Rust/Java/Python), respecting strings & comments
+/// - Clean operator/comma/for-semicolon/keyword spacing (`if (a == b) {`, `cin >> a >> b;`, `dp(n, 0)`)
+/// - Preserves `#include <...>`, `#define`, `vector<pair<int, int>>` templates, `1e-9`, `++i`, `->`, `::`
+/// - Removes trailing whitespace & collapses excessive blank lines
+pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String {
+    let tab_w = tab_w.max(2);
+    let total = rope.line_count();
+    let mut raw_lines: Vec<String> = (0..total).map(|r| rope.line(r)).collect();
+
+    // Trim trailing empty lines & leading empty lines
+    while raw_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        raw_lines.remove(0);
+    }
+    while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        raw_lines.pop();
+    }
+    if raw_lines.is_empty() {
+        return String::new();
+    }
+
+    let is_brace_lang = matches!(
+        lang,
+        Language::CLike | Language::Rust | Language::Java | Language::Go | Language::JsTs
+    );
+
+    if !is_brace_lang {
+        // Python / general clean hygiene: expand leading tabs, strip trailing ws, collapse >1 blank lines
+        let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+        let mut prev_blank = false;
+        let tab_spaces = " ".repeat(tab_w);
+        for line in raw_lines {
+            let trimmed_end = line.trim_end_matches([' ', '\t']);
+            if trimmed_end.is_empty() {
+                if !prev_blank {
+                    out.push(String::new());
+                    prev_blank = true;
+                }
+                continue;
+            }
+            prev_blank = false;
+            let lead_end = trimmed_end
+                .find(|c: char| c != ' ' && c != '\t')
+                .unwrap_or(trimmed_end.len());
+            let lead = trimmed_end[..lead_end].replace('\t', &tab_spaces);
+            out.push(format!("{}{}", lead, &trimmed_end[lead_end..]));
+        }
+        let mut res = out.join("\n");
+        res.push('\n');
+        return res;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut indent_level: usize = 0;
+    let mut in_block_comment = false;
+    let mut prev_blank = false;
+
+    for raw in raw_lines {
+        let trimmed_end = raw.trim_end_matches([' ', '\t']);
+        if trimmed_end.is_empty() {
+            if !prev_blank {
+                out.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        let trimmed = trimmed_end.trim_start_matches([' ', '\t']);
+        if in_block_comment {
+            // Preserve alignment of `* ` continuation inside `/* ... */`
+            let pad = " ".repeat(indent_level * tab_w);
+            let line_out = if trimmed.starts_with('*') {
+                format!("{} {}", pad, trimmed)
+            } else {
+                format!("{}{}", pad, trimmed)
+            };
+            out.push(line_out);
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+
+        // Preprocessor directives (`#include`, `#define`, `#ifdef`, `#pragma`) stay at col 0
+        if lang == Language::CLike && trimmed.starts_with('#') {
+            out.push(trimmed.to_string());
+            continue;
+        }
+
+        // Count leading closing braces `}` on this line to dedent BEFORE emitting
+        let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
+        let line_indent = indent_level.saturating_sub(leading_closes);
+
+        // `case X:` / `default:` / `public:` / `private:` / `protected:` outdent by 1 level
+        let is_label = is_case_or_access_label(trimmed);
+        let eff_indent = if is_label {
+            line_indent.saturating_sub(1)
+        } else {
+            line_indent
+        };
+
+        let formatted_body = if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            trimmed.to_string()
+        } else {
+            format_dsa_code_line(trimmed)
+        };
+
+        let pad = " ".repeat(eff_indent * tab_w);
+        out.push(format!("{}{}", pad, formatted_body));
+
+        // Update brace depth for subsequent lines (ignoring strings, chars, and comments)
+        let (net_open, net_close, ended_in_comment) = count_braces_in_line(&formatted_body);
+        in_block_comment = ended_in_comment;
+        // Apply leading closes first (clamped), then net remaining braces on the line
+        let after_lead = indent_level.saturating_sub(leading_closes);
+        let rem_closes = net_close.saturating_sub(leading_closes);
+        indent_level = after_lead.saturating_add(net_open).saturating_sub(rem_closes);
+    }
+
+    let mut res = out.join("\n");
+    res.push('\n');
+    res
+}
+
+fn is_case_or_access_label(trimmed: &str) -> bool {
+    if matches!(trimmed, "public:" | "private:" | "protected:" | "default:") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("case ") {
+        return rest.ends_with(':') && !rest.contains("::");
+    }
+    false
+}
+
+fn count_braces_in_line(line: &str) -> (usize, usize, bool) {
+    let b = line.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let mut open = 0usize;
+    let mut close = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut in_block = false;
+
+    while i < len {
+        if in_block {
+            if b[i] == b'*' && i + 1 < len && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < len {
+            if b[i + 1] == b'/' {
+                break;
+            }
+            if b[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            in_str = Some(b[i]);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'{' {
+            open += 1;
+        } else if b[i] == b'}' {
+            close += 1;
+        }
+        i += 1;
+    }
+    (open, close, in_block)
+}
+
+/// Format a single non-preprocessor, non-comment-only code line according to clean DSA style,
+/// preserving string/char literals and inline comments verbatim.
+fn format_dsa_code_line(line: &str) -> String {
+    // Split off trailing `// ...` comment (if any) outside strings/chars
+    let (code_part, comment_part) = split_trailing_line_comment(line);
+    let formatted_code = format_dsa_code_segment(code_part.trim_end());
+    match comment_part {
+        Some(cmt) => {
+            if formatted_code.is_empty() {
+                cmt.to_string()
+            } else {
+                format!("{}  {}", formatted_code, cmt.trim_start())
+            }
+        }
+        None => formatted_code,
+    }
+}
+
+fn split_trailing_line_comment(line: &str) -> (&str, Option<&str>) {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut in_block = false;
+    while i < b.len() {
+        if in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() {
+            if b[i + 1] == b'/' {
+                return (&line[..i], Some(&line[i..]));
+            }
+            if b[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            in_str = Some(b[i]);
+        }
+        i += 1;
+    }
+    (line, None)
+}
+
+fn format_dsa_code_segment(s: &str) -> String {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0usize;
+    let mut in_for_header = false;
+    let mut for_paren_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    let last_non_ws = |buf: &str| -> Option<u8> {
+        buf.as_bytes().iter().rev().copied().find(|c| *c != b' ')
+    };
+    let ensure_space = |buf: &mut String| {
+        if !buf.is_empty() && !buf.ends_with(' ') {
+            buf.push(' ');
+        }
+    };
+    let prev_word = |buf: &str| -> String {
+        let trimmed = buf.trim_end();
+        let start = trimmed
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        trimmed[start..].to_string()
+    };
+
+    while i < len {
+        // Preserve string / char literals verbatim
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if b[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+            continue;
+        }
+
+        // Preserve `/* ... */` inline block comments verbatim
+        if b[i] == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&s[start..i]);
+            continue;
+        }
+
+        // Collapse multiple horizontal spaces to a single space
+        if b[i] == b' ' || b[i] == b'\t' {
+            ensure_space(&mut out);
+            while i < len && (b[i] == b' ' || b[i] == b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Track `(` and `)` + clean space after control keywords `if(`, `for(`, `while(`, `switch(`, `catch(`
+        if b[i] == b'(' {
+            let pw = prev_word(&out);
+            if matches!(pw.as_str(), "if" | "for" | "while" | "switch" | "catch") {
+                ensure_space(&mut out);
+                if pw == "for" && !in_for_header {
+                    in_for_header = true;
+                    for_paren_depth = paren_depth + 1;
+                }
+            }
+            paren_depth += 1;
+            out.push('(');
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b')' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(')');
+            if in_for_header && paren_depth == for_paren_depth {
+                in_for_header = false;
+            }
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        // Opening brace `{`: ensure single space before `{` unless at start or after `(`/`,`/`[`/`{`
+        if b[i] == b'{' {
+            if let Some(prev) = last_non_ws(&out) {
+                if !matches!(prev, b'(' | b'[' | b'{' | b'=') {
+                    ensure_space(&mut out);
+                } else if prev == b'=' {
+                    ensure_space(&mut out);
+                }
+            }
+            out.push('{');
+            i += 1;
+            if i < len && b[i] != b'}' && b[i] != b';' && b[i] != b',' && b[i] != b' ' {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Closing brace `}`: ensure space before `}` in single-line blocks (`{return 0;}` -> `{ return 0; }`)
+        // and space after `}` before `else` / `while` / `catch` (`}else{` -> `} else {`)
+        if b[i] == b'}' {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('{') {
+                out.push(' ');
+            }
+            out.push('}');
+            i += 1;
+            if i < len && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Comma: no space before, single space after (unless followed by `)`/`}`/`]`)
+        if b[i] == b',' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(',');
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if i < len && !matches!(b[i], b')' | b'}' | b']') {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Semicolon: no space before; single space after when inside `for (...)` or multiple statements on a line
+        if b[i] == b';' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(';');
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if i < len && (in_for_header || !matches!(b[i], b')' | b'}')) {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Preserve `->`, `::`, `++`, `--` tightly
+        if i + 1 < len
+            && ((b[i] == b'-' && b[i + 1] == b'>')
+                || (b[i] == b':' && b[i + 1] == b':')
+                || (b[i] == b'+' && b[i + 1] == b'+')
+                || (b[i] == b'-' && b[i + 1] == b'-'))
+        {
+            out.push(b[i] as char);
+            out.push(b[i + 1] as char);
+            i += 2;
+            continue;
+        }
+
+        // Multi-char binary/comparison/assignment/stream operators
+        if i + 1 < len {
+            let two = &s[i..i + 2];
+            if matches!(
+                two,
+                "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|="
+                    | "^=" | "<<" | ">>" | "&&" | "||" | "=>"
+            ) {
+                // Keep `>>` tight when closing nested templates like `vector<vector<int>>`
+                let is_template_close = two == ">>" && looks_like_template_close(&out);
+                if is_template_close {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push_str(">>");
+                    i += 2;
+                } else {
+                    ensure_space(&mut out);
+                    out.push_str(two);
+                    i += 2;
+                    while i < len && b[i] == b' ' {
+                        i += 1;
+                    }
+                    if i < len && !matches!(b[i], b';' | b')' | b',' | b']') {
+                        out.push(' ');
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Single `=` assignment (not `==`, `!=`, `<=`, `>=`, `=>`)
+        if b[i] == b'=' {
+            ensure_space(&mut out);
+            out.push('=');
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if i < len {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Single `<` or `>` comparison (keep template `<...>` tight!)
+        if (b[i] == b'<' || b[i] == b'>')
+            && !(b[i] == b'<' && has_matching_template_gt(&s[i + 1..]))
+            && !(b[i] == b'>' && looks_like_template_close(&out))
+        {
+            ensure_space(&mut out);
+            out.push(b[i] as char);
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if i < len && !matches!(b[i], b';' | b')' | b',' | b']') {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // Binary `+` or `-` (skipping unary `-1`/`+x`, scientific notation `1e-9`/`1E+5`, and `++`/`--`)
+        if b[i] == b'+' || b[i] == b'-' {
+            let prev = last_non_ws(&out);
+            let is_sci = prev.is_some_and(|c| c == b'e' || c == b'E')
+                && out
+                    .trim_end()
+                    .as_bytes()
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|c| c.is_ascii_digit());
+            let is_binary = !is_sci
+                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b')' | b']' | b'_'));
+            if is_binary {
+                ensure_space(&mut out);
+                out.push(b[i] as char);
+                i += 1;
+                while i < len && b[i] == b' ' {
+                    i += 1;
+                }
+                if i < len {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+
+        // Clean `else{` -> `else {`
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.trim_end().to_string()
+}
+
+fn looks_like_template_close(before: &str) -> bool {
+    let mut depth = 0i32;
+    for ch in before.chars().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            ';' | '{' | '}' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_matching_template_gt(after: &str) -> bool {
+    let mut depth = 1i32;
+    let b = after.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'<' => {
+                if i + 1 < b.len() && b[i + 1] == b'<' {
+                    return false;
+                }
+                depth += 1;
+            }
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            b';' | b'{' | b'}' | b'=' | b'&' | b'|' | b'"' | b'\'' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,5 +1899,59 @@ mod tests {
         assert!(lc.starts_with("class Solution"));
         assert!(!lc.contains("dbg(a)"));
         assert!(!lc.contains("int main()"));
+    }
+
+    #[test]
+    fn formats_dsa_cpp_solution_cleanly_preserving_templates_and_sci_literals() {
+        let messy = "\
+#include <bits/stdc++.h>
+using namespace std;
+
+int main(){
+ios::sync_with_stdio(false);
+cin.tie(nullptr);
+int n;
+cin>>n;
+vector<pair<int,int>> a(n);
+vector<vector<int>> dp(n+1,vector<int>(n+1,-1));
+const double EPS=1e-9;
+for(int i=0;i<n;++i){
+if(i==0||a[i].first<=a[i-1].first){
+cout<<\"hello,world==1\"<<'\\n';
+}else{
+dp[i][0]+=1;
+}
+}
+return 0;
+}
+";
+        let expected = "\
+#include <bits/stdc++.h>
+using namespace std;
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    int n;
+    cin >> n;
+    vector<pair<int, int>> a(n);
+    vector<vector<int>> dp(n + 1, vector<int>(n + 1, -1));
+    const double EPS = 1e-9;
+    for (int i = 0; i < n; ++i) {
+        if (i == 0 || a[i].first <= a[i - 1].first) {
+            cout << \"hello,world==1\" << '\\n';
+        } else {
+            dp[i][0] += 1;
+        }
+    }
+    return 0;
+}
+";
+        let rope = Rope::from_str(messy);
+        let formatted = format_dsa_solution(&rope, Language::CLike, 4);
+        assert_eq!(formatted, expected);
+        // Idempotent: formatting a second time produces identical output!
+        let rope2 = Rope::from_str(&formatted);
+        assert_eq!(format_dsa_solution(&rope2, Language::CLike, 4), expected);
     }
 }
