@@ -1263,13 +1263,33 @@ fn format_hms(secs: u64) -> String {
 // =============================================================================
 
 // =============================================================================
-// 7. Native 0ms DSA Solution Formatter (Alt+F / Shift+Alt+F)
+// 7. Native 0ms DSA Solution Formatter (Shift+Alt+F / Ctrl+Alt+F)
 // =============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct SwitchCtx {
+    /// Brace depth right inside `switch (...) {` (where `case` / `default` labels live).
+    body_depth: usize,
+    /// True after a multi-line `case ...:` / `default:` label so its body indents +1 deeper.
+    in_case: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SingleStmt {
+    /// Brace depth where this brace-less control header lives.
+    depth: usize,
+    /// True for `if (...)` / `else if (...)` so a following `else` binds to the innermost open `if`.
+    is_if: bool,
+}
 
 /// Format a competitive programming / DSA solution cleanly in-memory:
 /// - Brace-aware indentation (4 spaces for C++/Rust/Java/Python), respecting strings & comments
-/// - Clean operator/comma/for-semicolon/keyword spacing (`if (a == b) {`, `cin >> a >> b;`, `dp(n, 0)`)
-/// - Preserves `#include <...>`, `#define`, `vector<pair<int, int>>` templates, `1e-9`, `++i`, `->`, `::`
+/// - Hierarchical `switch` / `case` / `default` indentation (`case` +1 inside `switch`, body +2)
+/// - Preserves brace-less single-statement `if` / `else` / `for` / `while` indentation
+/// - Clean operator/comma/for-semicolon/range-for/keyword spacing (`if (a == b) {`, `cin >> a;`, `(l + r) / 2`)
+/// - Keeps braced initializer lists tight (`min({a, b})`, `= {1, 2, 3}`, `push_back({v, w})`),
+///   unary `-`/`+` after keywords (`return -1;`, `case -1:`), C++14 digit separators (`1'000'000'007`),
+///   `#include <...>`, `vector<pair<int, int>>`, `operator<`, `1e-9`, `++i`, `->`, `::`
 /// - Removes trailing whitespace & collapses excessive blank lines
 pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String {
     let tab_w = tab_w.max(2);
@@ -1321,9 +1341,14 @@ pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String 
     let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut indent_level: usize = 0;
     let mut in_block_comment = false;
+    let mut in_preproc_cont = false;
     let mut prev_blank = false;
+    let mut switch_stack: Vec<SwitchCtx> = Vec::new();
+    let mut pending_switch = false;
+    // Open brace-less single-statement headers (`for (...)`, `if (...)`, `else`, `while (...)`)
+    let mut single_stmt_stack: Vec<SingleStmt> = Vec::new();
 
-    for raw in raw_lines {
+    for (line_idx, raw) in raw_lines.iter().enumerate() {
         let trimmed_end = raw.trim_end_matches([' ', '\t']);
         if trimmed_end.is_empty() {
             if !prev_blank {
@@ -1334,10 +1359,17 @@ pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String 
         }
         prev_blank = false;
 
+        // Multi-line `#define ... \` continuation: keep verbatim (trimmed end) without touching indent stacks
+        if in_preproc_cont {
+            out.push(trimmed_end.to_string());
+            in_preproc_cont = trimmed_end.ends_with('\\');
+            continue;
+        }
+
         let trimmed = trimmed_end.trim_start_matches([' ', '\t']);
         if in_block_comment {
-            // Preserve alignment of `* ` continuation inside `/* ... */`
-            let pad = " ".repeat(indent_level * tab_w);
+            let switch_extra = switch_stack.iter().filter(|s| s.in_case).count();
+            let pad = " ".repeat((indent_level + switch_extra + single_stmt_stack.len()) * tab_w);
             let line_out = if trimmed.starts_with('*') {
                 format!("{} {}", pad, trimmed)
             } else {
@@ -1353,37 +1385,187 @@ pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String 
         // Preprocessor directives (`#include`, `#define`, `#ifdef`, `#pragma`) stay at col 0
         if lang == Language::CLike && trimmed.starts_with('#') {
             out.push(trimmed.to_string());
+            in_preproc_cont = trimmed.ends_with('\\');
             continue;
         }
 
-        // Count leading closing braces `}` on this line to dedent BEFORE emitting
-        let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
-        let line_indent = indent_level.saturating_sub(leading_closes);
-
-        // `case X:` / `default:` / `public:` / `private:` / `protected:` outdent by 1 level
-        let is_label = is_case_or_access_label(trimmed);
-        let eff_indent = if is_label {
-            line_indent.saturating_sub(1)
-        } else {
-            line_indent
-        };
-
-        let formatted_body = if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        let is_comment_only = trimmed.starts_with("//") || trimmed.starts_with("/*");
+        let formatted_body = if is_comment_only {
             trimmed.to_string()
         } else {
-            format_dsa_code_line(trimmed)
+            format_dsa_code_line(trimmed, lang)
+        };
+        let code_no_comment = if is_comment_only {
+            ""
+        } else {
+            split_trailing_line_comment(&formatted_body, lang).0.trim()
+        };
+
+        // Count leading closing braces `}` on this line to dedent BEFORE emitting
+        let leading_closes = code_no_comment.chars().take_while(|&c| c == '}').count();
+        let line_brace_depth = indent_level.saturating_sub(leading_closes);
+
+        // Pop any `switch` contexts whose closing `}` just appeared on this line
+        while switch_stack
+            .last()
+            .is_some_and(|ctx| line_brace_depth < ctx.body_depth)
+        {
+            switch_stack.pop();
+        }
+        // Pop any brace-less single-stmt contexts whose enclosing block just closed
+        while single_stmt_stack
+            .last()
+            .is_some_and(|st| line_brace_depth < st.depth)
+        {
+            single_stmt_stack.pop();
+        }
+        // Allman-style `{` on the line right after a brace-less `if`/`for`/`while`/`else` aligns with the header
+        if code_no_comment.starts_with('{')
+            && single_stmt_stack
+                .last()
+                .is_some_and(|st| st.depth == line_brace_depth)
+        {
+            single_stmt_stack.pop();
+        }
+
+        // Classify labels (`case ...:` / `default:` inside `switch`, and `public:` / `private:` / `protected:`)
+        let case_colon = if !is_comment_only {
+            find_case_label_colon(code_no_comment, lang)
+        } else {
+            None
+        };
+        let in_current_switch = case_colon.is_some()
+            && switch_stack
+                .last()
+                .is_some_and(|ctx| ctx.body_depth == line_brace_depth);
+        let is_access = !is_comment_only && is_access_specifier(code_no_comment);
+
+        // Clear any stale single-statement indents if we hit a label at the same brace depth
+        if in_current_switch || is_access {
+            while single_stmt_stack
+                .last()
+                .is_some_and(|st| st.depth >= line_brace_depth)
+            {
+                single_stmt_stack.pop();
+            }
+        }
+
+        let switch_extra = if in_current_switch {
+            // `case` / `default` aligns directly inside its own `switch` (+1), inheriting any outer switches
+            switch_stack[..switch_stack.len() - 1]
+                .iter()
+                .filter(|s| s.in_case)
+                .count()
+        } else {
+            switch_stack.iter().filter(|s| s.in_case).count()
+        };
+        let single_extra = single_stmt_stack.len();
+
+        let eff_indent = if is_access {
+            line_brace_depth
+                .saturating_sub(1)
+                .saturating_add(switch_extra)
+                .saturating_add(single_extra)
+        } else {
+            line_brace_depth
+                .saturating_add(switch_extra)
+                .saturating_add(single_extra)
         };
 
         let pad = " ".repeat(eff_indent * tab_w);
         out.push(format!("{}{}", pad, formatted_body));
 
-        // Update brace depth for subsequent lines (ignoring strings, chars, and comments)
-        let (net_open, net_close, ended_in_comment) = count_braces_in_line(&formatted_body);
+        // Update brace depth for subsequent lines (ignoring strings, chars, digit separators, and comments)
+        let (net_open, net_close, ended_in_comment) = count_braces_in_line(&formatted_body, lang);
         in_block_comment = ended_in_comment;
-        // Apply leading closes first (clamped), then net remaining braces on the line
-        let after_lead = indent_level.saturating_sub(leading_closes);
         let rem_closes = net_close.saturating_sub(leading_closes);
-        indent_level = after_lead.saturating_add(net_open).saturating_sub(rem_closes);
+        let new_indent = line_brace_depth
+            .saturating_add(net_open)
+            .saturating_sub(rem_closes);
+
+        if !is_comment_only {
+            // Update `switch` stack state
+            if in_current_switch {
+                if let (Some(colon_idx), Some(top)) = (case_colon, switch_stack.last_mut()) {
+                    let after_colon = code_no_comment[colon_idx + 1..].trim();
+                    if net_open > rem_closes {
+                        // `case 'H': {` — the brace itself supplies the +1 indent
+                        top.in_case = false;
+                    } else if after_colon.is_empty() {
+                        // Multi-line `case 'H':` — subsequent statements indent +1 inside case
+                        top.in_case = true;
+                    } else if after_colon.ends_with(';') {
+                        // Self-contained single-line `case 'H': g = 0; break;` closes the case;
+                        // partial `case 'H': g = 0;` keeps `in_case = true` so a following `break;` indents cleanly.
+                        top.in_case = !(after_colon.contains("break;")
+                            || after_colon.contains("return")
+                            || after_colon.contains("continue;"));
+                    } else {
+                        top.in_case = true;
+                    }
+                }
+            }
+
+            if starts_switch_header(code_no_comment) {
+                if net_open > rem_closes {
+                    switch_stack.push(SwitchCtx {
+                        body_depth: new_indent,
+                        in_case: false,
+                    });
+                    pending_switch = false;
+                } else if net_open == 0 && !code_no_comment.ends_with(';') {
+                    pending_switch = true;
+                }
+            } else if pending_switch {
+                if net_open > rem_closes {
+                    switch_stack.push(SwitchCtx {
+                        body_depth: new_indent,
+                        in_case: false,
+                    });
+                }
+                pending_switch = false;
+            }
+
+            // Update brace-less single-statement stack (`if`/`else`/`for`/`while` without `{`)
+            if let Some(is_if) = classify_braceless_control_header(code_no_comment) {
+                single_stmt_stack.push(SingleStmt {
+                    depth: new_indent,
+                    is_if,
+                });
+            } else if !in_current_switch
+                && !is_access
+                && single_stmt_stack
+                    .last()
+                    .is_some_and(|st| new_indent <= st.depth)
+                && (code_no_comment.ends_with(';') || code_no_comment.ends_with('}'))
+            {
+                if next_code_line_starts_with_else(&raw_lines[line_idx + 1..]) {
+                    // Dangling-else rule: bind `else` to the innermost open `if` (preserving enclosing `for`/`while`)
+                    if let Some(pos) = single_stmt_stack
+                        .iter()
+                        .rposition(|st| st.depth >= new_indent && st.is_if)
+                    {
+                        single_stmt_stack.truncate(pos);
+                    } else if !code_no_comment.ends_with('}') {
+                        while single_stmt_stack
+                            .last()
+                            .is_some_and(|st| new_indent <= st.depth)
+                        {
+                            single_stmt_stack.pop();
+                        }
+                    }
+                } else {
+                    while single_stmt_stack
+                        .last()
+                        .is_some_and(|st| new_indent <= st.depth)
+                    {
+                        single_stmt_stack.pop();
+                    }
+                }
+            }
+        }
+
+        indent_level = new_indent;
     }
 
     let mut res = out.join("\n");
@@ -1391,17 +1573,204 @@ pub fn format_dsa_solution(rope: &Rope, lang: Language, tab_w: usize) -> String 
     res
 }
 
-fn is_case_or_access_label(trimmed: &str) -> bool {
-    if matches!(trimmed, "public:" | "private:" | "protected:" | "default:") {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix("case ") {
-        return rest.ends_with(':') && !rest.contains("::");
+fn is_access_specifier(code: &str) -> bool {
+    matches!(code, "public:" | "private:" | "protected:")
+}
+
+fn starts_switch_header(code: &str) -> bool {
+    if let Some(rest) = code.trim_start().strip_prefix("switch") {
+        return rest.trim_start().starts_with('(');
     }
     false
 }
 
-fn count_braces_in_line(line: &str) -> (usize, usize, bool) {
+/// True when `b[i]` is a C++14 digit separator (`1'000'000'007`, `0xFF'AA`), NOT a char literal.
+fn is_digit_separator(b: &[u8], i: usize) -> bool {
+    if i == 0 || i + 1 >= b.len() || b[i] != b'\'' {
+        return false;
+    }
+    if !b[i - 1].is_ascii_hexdigit() || !b[i + 1].is_ascii_hexdigit() {
+        return false;
+    }
+    let mut j = i - 1;
+    while j > 0 && (b[j].is_ascii_alphanumeric() || b[j] == b'\'' || b[j] == b'.') {
+        j -= 1;
+    }
+    let start = if b[j].is_ascii_alphanumeric() { j } else { j + 1 };
+    b.get(start).is_some_and(|c| c.is_ascii_digit())
+}
+
+/// True when `b[i]` is a Rust lifetime tick (`'a`, `'static`) rather than a char literal (`'a'`, `'\n'`).
+fn is_rust_lifetime_quote(b: &[u8], i: usize, lang: Language) -> bool {
+    if lang != Language::Rust || b[i] != b'\'' || i + 1 >= b.len() {
+        return false;
+    }
+    if b[i + 1] == b'\\' {
+        return false;
+    }
+    // Char literal is `'x'` (closing quote right after single char/UTF-8 scalar); lifetimes are `'a `, `'static`, etc.
+    let s = std::str::from_utf8(&b[i + 1..]).unwrap_or("");
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let next_after = chars.next();
+    (first.is_ascii_alphabetic() || first == '_') && next_after != Some('\'')
+}
+
+/// If `code` (without trailing `//` comment) starts with a `case ...:` or `default:` label,
+/// returns the byte offset of that label's `:`.
+fn find_case_label_colon(code: &str, lang: Language) -> Option<usize> {
+    let b = code.as_bytes();
+    if let Some(rest) = code.strip_prefix("default") {
+        let ws = rest.len() - rest.trim_start().len();
+        let idx = "default".len() + ws;
+        if b.get(idx) == Some(&b':') && b.get(idx + 1) != Some(&b':') {
+            return Some(idx);
+        }
+        return None;
+    }
+    let after_case = code.strip_prefix("case")?;
+    if !after_case.starts_with([' ', '\t', '(']) {
+        return None;
+    }
+    let mut i = "case".len();
+    let mut in_str: Option<u8> = None;
+    let mut in_block = false;
+    let mut pdepth = 0usize;
+    while i < b.len() {
+        if in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"'
+            || (b[i] == b'\''
+                && !is_digit_separator(b, i)
+                && !is_rust_lifetime_quote(b, i, lang))
+        {
+            in_str = Some(b[i]);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'(' {
+            pdepth += 1;
+        } else if b[i] == b')' {
+            pdepth = pdepth.saturating_sub(1);
+        } else if b[i] == b':' && pdepth == 0 {
+            if i + 1 < b.len() && b[i + 1] == b':' {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `Some(is_if)` when `code` (without trailing `//` comment) is a brace-less control header
+/// whose single body statement sits on the following line (`if`/`else if` -> `Some(true)`,
+/// `for`/`while`/`else`/`do` -> `Some(false)`).
+fn classify_braceless_control_header(code: &str) -> Option<bool> {
+    let c = code.trim();
+    if c.is_empty() || c.ends_with([';', '{', '}', ':', ',']) {
+        return None;
+    }
+    let s = c.trim_start_matches('}').trim_start();
+    if s == "else" || s == "do" {
+        return Some(false);
+    }
+    let (is_if, rest) = if let Some(r) = s.strip_prefix("else") {
+        let r = r.trim_start();
+        let r2 = r.strip_prefix("if")?.trim_start();
+        (true, r2.strip_prefix("constexpr").map(str::trim_start).unwrap_or(r2))
+    } else if let Some(r) = s.strip_prefix("if") {
+        let r = r.trim_start();
+        (true, r.strip_prefix("constexpr").map(str::trim_start).unwrap_or(r))
+    } else if let Some(r) = s.strip_prefix("for") {
+        (false, r.trim_start())
+    } else if let Some(r) = s.strip_prefix("while") {
+        (false, r.trim_start())
+    } else {
+        return None;
+    };
+
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let b = rest.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    while i < b.len() {
+        if let Some(q) = in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' || (b[i] == b'\'' && !is_digit_separator(b, i)) {
+            in_str = Some(b[i]);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'(' {
+            depth += 1;
+        } else if b[i] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return (i + 1 == b.len()).then_some(is_if);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn next_code_line_starts_with_else(remaining: &[String]) -> bool {
+    for line in remaining {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("else") {
+            return rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        }
+        return false;
+    }
+    false
+}
+
+fn count_braces_in_line(line: &str, lang: Language) -> (usize, usize, bool) {
     let b = line.as_bytes();
     let len = b.len();
     let mut i = 0usize;
@@ -1441,7 +1810,11 @@ fn count_braces_in_line(line: &str) -> (usize, usize, bool) {
                 continue;
             }
         }
-        if b[i] == b'"' || b[i] == b'\'' {
+        if b[i] == b'"'
+            || (b[i] == b'\''
+                && !is_digit_separator(b, i)
+                && !is_rust_lifetime_quote(b, i, lang))
+        {
             in_str = Some(b[i]);
             i += 1;
             continue;
@@ -1458,10 +1831,10 @@ fn count_braces_in_line(line: &str) -> (usize, usize, bool) {
 
 /// Format a single non-preprocessor, non-comment-only code line according to clean DSA style,
 /// preserving string/char literals and inline comments verbatim.
-fn format_dsa_code_line(line: &str) -> String {
+fn format_dsa_code_line(line: &str, lang: Language) -> String {
     // Split off trailing `// ...` comment (if any) outside strings/chars
-    let (code_part, comment_part) = split_trailing_line_comment(line);
-    let formatted_code = format_dsa_code_segment(code_part.trim_end());
+    let (code_part, comment_part) = split_trailing_line_comment(line, lang);
+    let formatted_code = format_dsa_code_segment(code_part.trim_end(), lang);
     match comment_part {
         Some(cmt) => {
             if formatted_code.is_empty() {
@@ -1474,7 +1847,7 @@ fn format_dsa_code_line(line: &str) -> String {
     }
 }
 
-fn split_trailing_line_comment(line: &str) -> (&str, Option<&str>) {
+fn split_trailing_line_comment(line: &str, lang: Language) -> (&str, Option<&str>) {
     let b = line.as_bytes();
     let mut i = 0usize;
     let mut in_str: Option<u8> = None;
@@ -1510,7 +1883,11 @@ fn split_trailing_line_comment(line: &str) -> (&str, Option<&str>) {
                 continue;
             }
         }
-        if b[i] == b'"' || b[i] == b'\'' {
+        if b[i] == b'"'
+            || (b[i] == b'\''
+                && !is_digit_separator(b, i)
+                && !is_rust_lifetime_quote(b, i, lang))
+        {
             in_str = Some(b[i]);
         }
         i += 1;
@@ -1518,7 +1895,83 @@ fn split_trailing_line_comment(line: &str) -> (&str, Option<&str>) {
     (line, None)
 }
 
-fn format_dsa_code_segment(s: &str) -> String {
+/// Inspect the `{ ... }` starting at `s[0]` (after `{`) to classify whether it is an inline
+/// statement block (`{ return 0; }`, needs inner spaces) vs a braced initializer list
+/// (`{1, 2, 3}`, `min({a, b})`, `push_back({v, w})`, stays tight) vs empty `{}` vs multi-line opener.
+fn inline_brace_is_statement_block(after_open: &str, lang: Language) -> bool {
+    let b = after_open.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    let mut in_str: Option<u8> = None;
+    let mut in_block = false;
+    let mut has_semi = false;
+    let mut has_non_ws = false;
+
+    while i < b.len() {
+        if in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            in_block = true;
+            has_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'"'
+            || (b[i] == b'\''
+                && !is_digit_separator(b, i)
+                && !is_rust_lifetime_quote(b, i, lang))
+        {
+            in_str = Some(b[i]);
+            has_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'{' {
+            depth += 1;
+            has_non_ws = true;
+        } else if b[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                if !has_non_ws {
+                    return false; // empty `{}` stays tight
+                }
+                return if lang == Language::Rust {
+                    true
+                } else {
+                    has_semi
+                };
+            }
+        } else if !b[i].is_ascii_whitespace() {
+            has_non_ws = true;
+            if b[i] == b';' {
+                has_semi = true;
+            }
+        }
+        i += 1;
+    }
+    // Multi-line opener (no matching `}` on this line)
+    true
+}
+
+fn format_dsa_code_segment(s: &str, lang: Language) -> String {
     let b = s.as_bytes();
     let len = b.len();
     let mut out = String::with_capacity(len + 16);
@@ -1526,6 +1979,9 @@ fn format_dsa_code_segment(s: &str) -> String {
     let mut in_for_header = false;
     let mut for_paren_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut template_depth = 0usize;
+    let mut brace_is_block_stack: Vec<bool> = Vec::new();
+    let case_label_colon = find_case_label_colon(s, lang);
 
     let last_non_ws = |buf: &str| -> Option<u8> {
         buf.as_bytes().iter().rev().copied().find(|c| *c != b' ')
@@ -1545,8 +2001,12 @@ fn format_dsa_code_segment(s: &str) -> String {
     };
 
     while i < len {
-        // Preserve string / char literals verbatim
-        if b[i] == b'"' || b[i] == b'\'' {
+        // Preserve string / char literals verbatim (skipping C++14 digit separators & Rust lifetimes)
+        if b[i] == b'"'
+            || (b[i] == b'\''
+                && !is_digit_separator(b, i)
+                && !is_rust_lifetime_quote(b, i, lang))
+        {
             let q = b[i];
             let start = i;
             i += 1;
@@ -1586,6 +2046,35 @@ fn format_dsa_code_segment(s: &str) -> String {
             continue;
         }
 
+        // Preserve C++ operator overload tokens tightly (`operator<`, `operator==`, `operator+`, etc.)
+        if prev_word(&out) == "operator" && !out.ends_with(' ') {
+            if i + 2 < len && matches!(&s[i..i + 3], "<<=" | ">>=" | "<=>") {
+                out.push_str(&s[i..i + 3]);
+                i += 3;
+                continue;
+            }
+            if i + 1 < len
+                && matches!(
+                    &s[i..i + 2],
+                    "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|="
+                        | "^=" | "<<" | ">>" | "&&" | "||" | "++" | "--" | "->" | "()" | "[]"
+                )
+            {
+                out.push_str(&s[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if matches!(
+                b[i],
+                b'<' | b'>' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~'
+                    | b'!'
+            ) {
+                out.push(b[i] as char);
+                i += 1;
+                continue;
+            }
+        }
+
         // Track `(` and `)` + clean space after control keywords `if(`, `for(`, `while(`, `switch(`, `catch(`
         if b[i] == b'(' {
             let pw = prev_word(&out);
@@ -1617,27 +2106,51 @@ fn format_dsa_code_segment(s: &str) -> String {
             continue;
         }
 
-        // Opening brace `{`: ensure single space before `{` unless at start or after `(`/`,`/`[`/`{`
+        // Opening brace `{`: distinguish inline statement blocks (`{ return 0; }`) from braced
+        // initializer lists (`min({a, b})`, `= {1, 2, 3}`, `push_back({v, w})`, `Point{1, 2}`)
         if b[i] == b'{' {
+            template_depth = 0;
+            let is_block = inline_brace_is_statement_block(&s[i + 1..], lang);
             if let Some(prev) = last_non_ws(&out) {
-                if !matches!(prev, b'(' | b'[' | b'{' | b'=') {
-                    ensure_space(&mut out);
-                } else if prev == b'=' {
+                if matches!(prev, b'(' | b'[' | b'{') {
+                    // Tight after `(`, `[`, `{` (e.g. `min({a, b})`, `{{1, 0}, {0, 1}}`)
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                } else if !is_block
+                    && !out.ends_with(' ')
+                    && (prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'>')
+                    && !matches!(
+                        prev_word(&out).as_str(),
+                        "return" | "co_return" | "else" | "do" | "try" | "struct" | "class"
+                            | "enum" | "union" | "namespace"
+                    )
+                {
+                    // Preserve tight C++ uniform initialization (`Point{1, 2}`, `vector<int>{n, 0}`, `int x{0};`)
+                } else {
                     ensure_space(&mut out);
                 }
             }
+            brace_is_block_stack.push(is_block);
             out.push('{');
             i += 1;
-            if i < len && b[i] != b'}' && b[i] != b';' && b[i] != b',' && b[i] != b' ' {
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if is_block && i < len && !matches!(b[i], b'}' | b';' | b',') {
                 out.push(' ');
             }
             continue;
         }
 
-        // Closing brace `}`: ensure space before `}` in single-line blocks (`{return 0;}` -> `{ return 0; }`)
-        // and space after `}` before `else` / `while` / `catch` (`}else{` -> `} else {`)
+        // Closing brace `}`: tight for initializer lists, spaced for single-line statement blocks
         if b[i] == b'}' {
-            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('{') {
+            template_depth = 0;
+            let is_block = brace_is_block_stack.pop().unwrap_or(true);
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if is_block && !out.is_empty() && !out.ends_with('{') {
                 out.push(' ');
             }
             out.push('}');
@@ -1666,6 +2179,7 @@ fn format_dsa_code_segment(s: &str) -> String {
 
         // Semicolon: no space before; single space after when inside `for (...)` or multiple statements on a line
         if b[i] == b';' {
+            template_depth = 0;
             while out.ends_with(' ') {
                 out.pop();
             }
@@ -1693,6 +2207,53 @@ fn format_dsa_code_segment(s: &str) -> String {
             continue;
         }
 
+        // Single `:` in `case ...:` / `default:` labels and C++/Java range-based `for (auto& x : v)`
+        if b[i] == b':' {
+            if case_label_colon == Some(i) {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(':');
+                i += 1;
+                while i < len && b[i] == b' ' {
+                    i += 1;
+                }
+                if i < len {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if in_for_header && paren_depth == for_paren_depth && lang != Language::Rust {
+                ensure_space(&mut out);
+                out.push(':');
+                i += 1;
+                while i < len && b[i] == b' ' {
+                    i += 1;
+                }
+                if i < len && b[i] != b')' {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+
+        // 3-char operators (`<<=`, `>>=`, `<=>`, `===`, `!==`) BEFORE 2-char operators
+        if i + 2 < len {
+            let three = &s[i..i + 3];
+            if matches!(three, "<<=" | ">>=" | "<=>" | "===" | "!==") {
+                ensure_space(&mut out);
+                out.push_str(three);
+                i += 3;
+                while i < len && b[i] == b' ' {
+                    i += 1;
+                }
+                if i < len && !matches!(b[i], b';' | b')' | b',' | b']') {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+
         // Multi-char binary/comparison/assignment/stream operators
         if i + 1 < len {
             let two = &s[i..i + 2];
@@ -1702,12 +2263,12 @@ fn format_dsa_code_segment(s: &str) -> String {
                     | "^=" | "<<" | ">>" | "&&" | "||" | "=>"
             ) {
                 // Keep `>>` tight when closing nested templates like `vector<vector<int>>`
-                let is_template_close = two == ">>" && looks_like_template_close(&out);
-                if is_template_close {
+                if two == ">>" && template_depth >= 2 {
                     while out.ends_with(' ') {
                         out.pop();
                     }
                     out.push_str(">>");
+                    template_depth -= 2;
                     i += 2;
                 } else {
                     ensure_space(&mut out);
@@ -1738,13 +2299,48 @@ fn format_dsa_code_segment(s: &str) -> String {
             continue;
         }
 
-        // Single `<` or `>` comparison (keep template `<...>` tight!)
-        if (b[i] == b'<' || b[i] == b'>')
-            && !(b[i] == b'<' && has_matching_template_gt(&s[i + 1..]))
-            && !(b[i] == b'>' && looks_like_template_close(&out))
-        {
+        // Single `<` or `>` comparison vs template angle brackets
+        if b[i] == b'<' {
+            let pw = prev_word(&out);
+            let prev = last_non_ws(&out);
+            let attached_ident_or_turbo = (!out.ends_with(' ') || pw == "template")
+                && (prev == Some(b':')
+                    || (!pw.is_empty()
+                        && !pw.as_bytes()[0].is_ascii_digit()
+                        && !matches!(
+                            pw.as_str(),
+                            "return" | "if" | "while" | "for" | "case" | "else" | "throw"
+                                | "and" | "or" | "not"
+                        )));
+            if attached_ident_or_turbo && has_matching_template_gt(&s[i + 1..], lang) {
+                template_depth += 1;
+                out.push('<');
+                i += 1;
+                continue;
+            }
             ensure_space(&mut out);
-            out.push(b[i] as char);
+            out.push('<');
+            i += 1;
+            while i < len && b[i] == b' ' {
+                i += 1;
+            }
+            if i < len && !matches!(b[i], b';' | b')' | b',' | b']') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if b[i] == b'>' {
+            if template_depth > 0 {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                template_depth -= 1;
+                out.push('>');
+                i += 1;
+                continue;
+            }
+            ensure_space(&mut out);
+            out.push('>');
             i += 1;
             while i < len && b[i] == b' ' {
                 i += 1;
@@ -1755,18 +2351,20 @@ fn format_dsa_code_segment(s: &str) -> String {
             continue;
         }
 
-        // Binary `+` or `-` (skipping unary `-1`/`+x`, scientific notation `1e-9`/`1E+5`, and `++`/`--`)
+        // Binary `+` or `-` (skipping unary `-1`/`+x`, keywords `return -1;`/`case -1:`, scientific `1e-9`, `++`/`--`)
         if b[i] == b'+' || b[i] == b'-' {
             let prev = last_non_ws(&out);
-            let is_sci = prev.is_some_and(|c| c == b'e' || c == b'E')
-                && out
-                    .trim_end()
-                    .as_bytes()
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|c| c.is_ascii_digit());
+            let pw = prev_word(&out);
+            let is_sci = !out.ends_with(' ')
+                && prev.is_some_and(|c| c == b'e' || c == b'E')
+                && pw.as_bytes().first().is_some_and(|c| c.is_ascii_digit());
+            let prev_is_unary_kw = matches!(
+                pw.as_str(),
+                "return" | "case" | "else" | "throw" | "co_return" | "yield" | "await" | "delete"
+                    | "new" | "sizeof"
+            );
             let is_binary = !is_sci
+                && !prev_is_unary_kw
                 && prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b')' | b']' | b'_'));
             if is_binary {
                 ensure_space(&mut out);
@@ -1782,7 +2380,30 @@ fn format_dsa_code_segment(s: &str) -> String {
             }
         }
 
-        // Clean `else{` -> `else {`
+        // Binary `/` and `%` (skipping `/` in JS/TS for regex safety; `//`, `/*`, `/=`, `%=` already handled above)
+        if b[i] == b'%' || (b[i] == b'/' && lang != Language::JsTs) {
+            let prev = last_non_ws(&out);
+            let pw = prev_word(&out);
+            let prev_is_unary_kw = matches!(
+                pw.as_str(),
+                "return" | "case" | "else" | "throw" | "co_return"
+            );
+            if !prev_is_unary_kw
+                && prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b')' | b']' | b'_'))
+            {
+                ensure_space(&mut out);
+                out.push(b[i] as char);
+                i += 1;
+                while i < len && b[i] == b' ' {
+                    i += 1;
+                }
+                if i < len {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -1791,30 +2412,21 @@ fn format_dsa_code_segment(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-fn looks_like_template_close(before: &str) -> bool {
-    let mut depth = 0i32;
-    for ch in before.chars().rev() {
-        match ch {
-            '>' => depth += 1,
-            '<' => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            ';' | '{' | '}' => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn has_matching_template_gt(after: &str) -> bool {
+fn has_matching_template_gt(after: &str, lang: Language) -> bool {
     let mut depth = 1i32;
+    let mut pdepth = 0usize;
     let b = after.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
         match b[i] {
+            b'(' => pdepth += 1,
+            b')' => {
+                if pdepth == 0 {
+                    // Unmatched `)` like `(a < b) + (c > d)` -> comparison, NOT a template!
+                    return false;
+                }
+                pdepth -= 1;
+            }
             b'<' => {
                 if i + 1 < b.len() && b[i + 1] == b'<' {
                     return false;
@@ -1822,12 +2434,29 @@ fn has_matching_template_gt(after: &str) -> bool {
                 depth += 1;
             }
             b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
+                if pdepth == 0 {
+                    // Reject spaced comparison `c > d` (allow C++98 nested `> >` where prev non-ws is `>`)
+                    if i > 0 && b[i - 1] == b' ' {
+                        let prev_non_ws = b[..i].iter().rev().copied().find(|c| *c != b' ');
+                        if prev_non_ws != Some(b'>') {
+                            return false;
+                        }
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        // A template's closing `>` is never directly attached to an alphanumeric operand (`c>d`)
+                        return b
+                            .get(i + 1)
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+                    }
                 }
             }
-            b';' | b'{' | b'}' | b'=' | b'&' | b'|' | b'"' | b'\'' => return false,
+            b'&' if i + 1 < b.len() && b[i + 1] == b'&' => return false,
+            b'|' if i + 1 < b.len() && b[i + 1] == b'|' => return false,
+            b'\'' if !is_digit_separator(b, i) && !is_rust_lifetime_quote(b, i, lang) => {
+                return false;
+            }
+            b';' | b'{' | b'}' | b'=' | b'"' | b'?' => return false,
             _ => {}
         }
         i += 1;
@@ -1953,5 +2582,226 @@ int main() {
         // Idempotent: formatting a second time produces identical output!
         let rope2 = Rope::from_str(&formatted);
         assert_eq!(format_dsa_solution(&rope2, Language::CLike, 4), expected);
+    }
+
+    #[test]
+    fn formats_switch_case_hierarchically_including_blocks_and_nested_switches() {
+        let messy = "\
+int main() {
+    for (int i = 0; i < n; ++i) {
+        switch(gesture){
+        case 'H':
+            g=0;
+            break;
+        case 'P':
+            if(flag){
+                g=1;
+            }
+            break;
+        case 'S': {
+            int tmp=2;
+            g=tmp;
+            break;
+        }
+        case Direction::None:
+        default:
+            return -1;
+        }
+        switch(x){
+        case 1: g=10; break;
+        case 2: g=20; break;
+        }
+    }
+}
+";
+        let expected = "\
+int main() {
+    for (int i = 0; i < n; ++i) {
+        switch (gesture) {
+            case 'H':
+                g = 0;
+                break;
+            case 'P':
+                if (flag) {
+                    g = 1;
+                }
+                break;
+            case 'S': {
+                int tmp = 2;
+                g = tmp;
+                break;
+            }
+            case Direction::None:
+            default:
+                return -1;
+        }
+        switch (x) {
+            case 1: g = 10; break;
+            case 2: g = 20; break;
+        }
+    }
+}
+";
+        let rope = Rope::from_str(messy);
+        let formatted = format_dsa_solution(&rope, Language::CLike, 4);
+        assert_eq!(formatted, expected);
+        assert_eq!(
+            format_dsa_solution(&Rope::from_str(&formatted), Language::CLike, 4),
+            expected
+        );
+    }
+
+    #[test]
+    fn formats_dsa_edge_cases_init_lists_unary_digit_seps_braceless_and_ops() {
+        let messy = "\
+#include <bits/stdc++.h>
+#define rep(i, n) \\
+    for (int i = 0; i < (n); ++i)
+using namespace std;
+
+struct Node {
+    int v;
+    bool operator<(const Node& o) const { return v<o.v; }
+    bool operator==(const Node& o) const { return v==o.v; }
+};
+
+class Solution {
+public:
+    int solve(vector<vector<pair<int,int>>>& adj, int n) {
+        const int MOD = 1'000'000'007;
+        vector<int> a = { 1, 2, 3 };
+        int ans = min({ f1, p1, f2, p2 });
+        adj[0].push_back({1,2});
+        vector<pair<int,int>> dirs = {{1,0},{-1,0},{0,1},{0,-1}};
+        int mid=(l+r)/2;
+        ans=(ans+mid)%MOD;
+        int x=1;
+        x<<=2;
+        x>>=1;
+        if((a<b)+(c>d) || max(a<b, c > d))
+            return -1;
+        for(int i=0;i<n;++i)
+            for(auto& [v,w]:adj[i])
+                if(v>0)
+                    ans+=w;
+                else
+                    ans-=w;
+        function<void(int&)> f = [&](int& k) { k+=1; };
+        return ans;
+    }
+};
+";
+        let expected = "\
+#include <bits/stdc++.h>
+#define rep(i, n) \\
+    for (int i = 0; i < (n); ++i)
+using namespace std;
+
+struct Node {
+    int v;
+    bool operator<(const Node& o) const { return v < o.v; }
+    bool operator==(const Node& o) const { return v == o.v; }
+};
+
+class Solution {
+public:
+    int solve(vector<vector<pair<int, int>>>& adj, int n) {
+        const int MOD = 1'000'000'007;
+        vector<int> a = {1, 2, 3};
+        int ans = min({f1, p1, f2, p2});
+        adj[0].push_back({1, 2});
+        vector<pair<int, int>> dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        int mid = (l + r) / 2;
+        ans = (ans + mid) % MOD;
+        int x = 1;
+        x <<= 2;
+        x >>= 1;
+        if ((a < b) + (c > d) || max(a < b, c > d))
+            return -1;
+        for (int i = 0; i < n; ++i)
+            for (auto& [v, w] : adj[i])
+                if (v > 0)
+                    ans += w;
+                else
+                    ans -= w;
+        function<void(int&)> f = [&](int& k) { k += 1; };
+        return ans;
+    }
+};
+";
+        let rope = Rope::from_str(messy);
+        let formatted = format_dsa_solution(&rope, Language::CLike, 4);
+        assert_eq!(formatted, expected);
+        assert_eq!(
+            format_dsa_solution(&Rope::from_str(&formatted), Language::CLike, 4),
+            expected
+        );
+    }
+
+    #[test]
+    fn formats_nested_switch_allman_braces_and_rust_lifetimes() {
+        let cpp = "\
+for(int i=0;i<n;++i)
+switch(a){
+case 'H':
+switch(b){
+case 0:
+ans+=1;
+break;
+}
+break;
+}
+if(ok)
+{
+done();
+}
+";
+        let cpp_exp = "\
+for (int i = 0; i < n; ++i)
+    switch (a) {
+        case 'H':
+            switch (b) {
+                case 0:
+                    ans += 1;
+                    break;
+            }
+            break;
+    }
+if (ok)
+{
+    done();
+}
+";
+        let out_cpp = format_dsa_solution(&Rope::from_str(cpp), Language::CLike, 4);
+        assert_eq!(out_cpp, cpp_exp);
+        assert_eq!(
+            format_dsa_solution(&Rope::from_str(&out_cpp), Language::CLike, 4),
+            cpp_exp
+        );
+
+        let rust = "\
+fn pick<'a>(x: &'a str, g: char) -> i32 {
+match g {
+'H'=>0,
+'P'=>1,
+_=>2,
+}
+}
+";
+        let rust_exp = "\
+fn pick<'a>(x: &'a str, g: char) -> i32 {
+    match g {
+        'H' => 0,
+        'P' => 1,
+        _ => 2,
+    }
+}
+";
+        let out_rust = format_dsa_solution(&Rope::from_str(rust), Language::Rust, 4);
+        assert_eq!(out_rust, rust_exp);
+        assert_eq!(
+            format_dsa_solution(&Rope::from_str(&out_rust), Language::Rust, 4),
+            rust_exp
+        );
     }
 }
